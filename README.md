@@ -347,6 +347,8 @@ Omit `--renderer` and supply `"audio"` (and optionally `"audio_sha256"` / `"refe
 
 For review in place, use `job` with `--no-clips` instead of `--stage`. Every chapter must have existing audio. The job stores timestamps and review JSON, reads flagged ranges into memory for retries and leaves the source audio in place. Listen to the master at the queue's `clip_start` and `clip_end` times. Resume with the same flag and workspace. Rendering and staging are disabled in this mode.
 
+To approve an in-place review, add `--receipt delivery/job.json` to the same `job --no-clips` command. Supply a manifest with `source_run_id` and each chapter's `book_id`, `plan_id`, `chapter`, `audio_sha256` and `reference_sha256`. Use `--manifest-sha256 HASH` to pin the selection. The receipt records absolute paths and hashes for the approved audio, script and review evidence. Every chapter must pass. Repeating the command accepts an identical receipt and refuses to replace a different one.
+
 ```powershell
 $json = & $env:INTAKE_WHISPER_PYTHON src/whisper_review.py job $manifest $workspace `
   --model $env:INTAKE_WHISPER_MODEL --ffmpeg $env:INTAKE_FFMPEG --stage $stage

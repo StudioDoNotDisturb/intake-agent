@@ -1090,6 +1090,15 @@ def _synthesize_with_retries(args, chapter_id, binding, reference, reference_has
 
 def job(args):
     manifest, manifest_hash = read_hashed(args.manifest)
+    approval = getattr(args, "receipt", None)
+    expected = getattr(args, "manifest_sha256", None)
+    if expected and expected.lower() != manifest_hash.lower():
+        raise ValueError("Manifest does not match the expected SHA-256")
+    if approval:
+        if not getattr(args, "no_clips", False) or not manifest.get("source_run_id"):
+            raise ValueError("--receipt requires --no-clips and a manifest source_run_id")
+        if approval.suffix.lower() != ".json" or approval.is_symlink() or approval.parent.is_symlink():
+            raise ValueError("Choose a regular JSON path for the approval receipt")
     chapters = manifest["chapters"]
     if not isinstance(chapters, dict) or not chapters:
         raise ValueError("A job needs a nonempty chapter map")
@@ -1149,6 +1158,9 @@ def job(args):
             raise ValueError(f"Chapter {chapter_id} differs from the synthesis handoff")
         if not original and "audio_sha256" in chapter:
             raise ValueError("An audio hash requires existing chapter audio")
+        if approval and not all(field in chapter for field in
+                                ("book_id", "plan_id", "chapter", "audio_sha256", "reference_sha256")):
+            raise ValueError(f"Chapter {chapter_id} lacks required approval bindings")
         bindings[chapter_id] = {**binding, **{field: chapter[field] for field in
                                 ("book_id", "plan_id", "chapter") if field in chapter}}
     roster = workspace / "job-inputs.json"
@@ -1210,9 +1222,12 @@ def job(args):
         }
         if attempts_log is not None:
             chapter_status["synthesis_attempts"] = attempts_log
+        review_hash = digest(review)
+        if approval:
+            chapter_status.update(reference=str(reference), review_sha256=review_hash)
         status[chapter_id] = chapter_status
         sources.extend([(chapter_id + audio.suffix.lower(), audio, identity["audio_sha256"]),
-                        (chapter_id + ".review.json", review, digest(review)),
+                        (chapter_id + ".review.json", review, review_hash),
                         (chapter_id + ".script.txt", reference, binding["reference_sha256"]),
                         (chapter_id + ".queue.json", folder / "queue.json", result["queue_sha256"]),
                         (chapter_id + ".decisions.json", folder / "decisions.json", result["decisions_sha256"]),
@@ -1255,6 +1270,16 @@ def job(args):
         print(f"Staging receipt: {receipt}", file=sys.stderr)
         for line in next_commands:
             print(f"  {line}", file=sys.stderr)
+    if approval:
+        if not result["ready"]:
+            if approval.exists():
+                raise ValueError("Existing approval conflicts with pending review")
+            return result
+        result["storage"] = "in-place"
+        approval.parent.mkdir(parents=True, exist_ok=True)
+        write_json(approval, result, create=True)
+        if approval.is_symlink() or read(approval) != result:
+            raise ValueError("Existing approval receipt differs from this review")
     return result
 
 
@@ -1295,6 +1320,8 @@ def main():
     run.add_argument("--learned", action="append", type=Path, default=[], help="Prior review or learned.json file to verify against new clips")
     run.add_argument("--no-clips", action="store_true",
                      help="Review existing audio in place without writing clips, rendering or staging")
+    run.add_argument("--receipt", type=Path, help="Write a passing in-place approval receipt (requires --no-clips)")
+    run.add_argument("--manifest-sha256", help="Require this exact manifest digest before review")
     run.add_argument("--stage", type=Path, help="New local staging directory for Rust plan/verify/apply delivery")
     repair = commands.add_parser("patch", help="Apply an equal-length donor interval to a new WAV")
     for name in ("audio", "donor", "output"):

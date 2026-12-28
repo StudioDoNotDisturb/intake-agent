@@ -166,13 +166,19 @@ class NarrationReviewTests(unittest.TestCase):
         script = self.root / "script.txt"
         script.write_text("Ask Newport today.", encoding="utf-8")
         manifest = self.root / "manifest.json"
-        manifest.write_text(json.dumps({"chapters": {"001": {
-            "audio": audio.name, "reference": script.name,
-        }}}), encoding="utf-8")
+        review.write_json(manifest, {"source_run_id": "test", "chapters": {"001": {
+            "audio": audio.name, "reference": script.name, "book_id": "book", "plan_id": "plan",
+            "chapter": 1, "audio_sha256": review.digest(audio), "reference_sha256": review.digest(script),
+        }}})
         workspace = self.root / "review"
         args = argparse.Namespace(manifest=manifest, workspace=workspace, model=model,
                                   ffmpeg=ffmpeg, language="en", renderer=None,
                                   max_retries=0, learned=[], stage=None, no_clips=True)
+        args.receipt = self.root / "delivery" / "job.json"
+        args.manifest_sha256 = "0" * 64
+        with self.assertRaisesRegex(ValueError, "Manifest"):
+            review.job(args)
+        args.manifest_sha256 = review.digest(manifest)
         for field in ("renderer", "stage"):
             with self.assertRaisesRegex(ValueError, "--no-clips"):
                 review.job(argparse.Namespace(**{**vars(args), field: self.root / field}))
@@ -189,11 +195,31 @@ class NarrationReviewTests(unittest.TestCase):
             self.assertEqual(result, review.job(args))
             samples.assert_called_once()
             self.assertEqual(samples.call_args.args[:2], (ffmpeg, audio))
+        self.assertFalse(args.receipt.exists())
         entry = review.read(Path(result["chapters"]["001"]["rerun"]))["clips"][0]
         self.assertIn("pcm_sha256", entry)
         self.assertNotIn("clip_sha256", entry)
         self.assertFalse(list(workspace.rglob("clips")))
         self.assertTrue(all(path.suffix == ".json" for path in workspace.rglob("*") if path.is_file()))
+
+        class PassingModel:
+            def transcribe(self, pcm, **kwargs):
+                return [_fake_segment("Ask Newport today", len(pcm) / 16000.0)], _FakeInfo()
+
+        args.workspace = self.root / "passing"
+        with patch.object(review, "decode", return_value=np.zeros(16000, dtype="<i2")), \
+             patch("whisper_worker.faster_model", return_value=PassingModel()):
+            approved = review.job(args)
+            self.assertEqual(approved, review.read(args.receipt))
+            self.assertEqual(approved["storage"], "in-place")
+            chapter = approved["chapters"]["001"]
+            self.assertEqual(chapter["reference"], str(script))
+            self.assertEqual(chapter["review_sha256"], review.digest(Path(chapter["review"])))
+            self.assertEqual(approved, review.job(args))
+            review.write_json(args.receipt, {})
+            with self.assertRaisesRegex(ValueError, "differs"):
+                review.job(args)
+            self.assertEqual(review.read(args.receipt), {})
 
     def test_job_stages_only_when_ready_and_prints_rust_commands(self):
         model = self._setup_model_dir()
