@@ -339,6 +339,8 @@ Omit `--renderer` and supply `"audio"` (and optionally `"audio_sha256"` / `"refe
 }
 ```
 
+For review in place, use `job` with `--no-clips` instead of `--stage`. Every chapter must have existing audio. The job stores timestamps and review JSON, reads flagged ranges into memory for retries and leaves the source audio in place. Listen to the master at the queue's `clip_start` and `clip_end` times. Resume with the same flag and workspace. Rendering and staging are disabled in this mode.
+
 ```powershell
 $json = & $env:INTAKE_WHISPER_PYTHON src/whisper_review.py job $manifest $workspace `
   --model $env:INTAKE_WHISPER_MODEL --ffmpeg $env:INTAKE_FFMPEG --stage $stage
