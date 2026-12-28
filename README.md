@@ -125,6 +125,12 @@ $root = 'C:\fixtures\photos'
 
 `duplicates <absolute-root> <relative-file>...` groups the explicitly selected files by byte length and full SHA-256. It produces a review report without moving or deleting files.
 
+`duplicate-discover <absolute-directory>` reviews the immediate regular files in one directory. It groups files by size, then fully hashes candidates through the same guarded scanner. It does not recurse or follow links; it fails if the directory contains more than 1,000 entries or a candidate cannot be inspected. This is a point-in-time review, not deletion authorization. Check ownership and project references separately.
+
+For reviewed pairs, create an existing quarantine directory under the same root and a decisions JSON file outside it, such as `[{"duplicate":"copy.jpg","keeper":"original.jpg","expected_sha256":"<reviewed 64-digit hash>"}]`. Run `duplicate-plan <absolute-root> <relative-quarantine-dir> <decisions.json>` and save the resulting plan. The planner rehashes both paths, rejects mismatches and hard-linked pairs, and binds the keeper to the plan. Review every path, then use `verify`, `apply`, `receipt`, and if needed `undo-plan` through the existing approval and journal workflow. The keeper is rechecked at verification and immediately before each action; concurrent writers must be kept away from the directory. The plan quarantines via same-root moves where supported and never purges. Ownership and project references require human review. A separate exact-target approval is required for a later purge.
+
+Native NAS execution has not been validated for this new workflow. Existing Linux execution requires a private btrfs anchor and strict directory/file permissions; ordinary shared NAS folders may not qualify. Do not relax those checks. The discovery command itself remains subject to the existing platform and root restrictions, including the Windows network-root rejection.
+
 ### Get optional local vision suggestions
 
 ```powershell
@@ -338,6 +344,8 @@ Omit `--renderer` and supply `"audio"` (and optionally `"audio_sha256"` / `"refe
   }
 }
 ```
+
+For review in place, use `job` with `--no-clips` instead of `--stage`. Every chapter must have existing audio. The job stores timestamps and review JSON, reads flagged ranges into memory for retries and leaves the source audio in place. Listen to the master at the queue's `clip_start` and `clip_end` times. Resume with the same flag and workspace. Rendering and staging are disabled in this mode.
 
 ```powershell
 $json = & $env:INTAKE_WHISPER_PYTHON src/whisper_review.py job $manifest $workspace `

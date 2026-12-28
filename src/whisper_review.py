@@ -347,7 +347,19 @@ def _transcribe_narration(model_path, pcm, language, model_cache=None):
     return info.language, (asdict(segment) for segment in segments), versions
 
 
-def _run_rerun(queue, queue_hash, review, review_hash, model_path, language, *, include_retained=False, model_cache=None):
+def review_samples(ffmpeg, audio, item):
+    # Match the WAV extraction settings, but send PCM directly to Whisper.
+    raw = subprocess.check_output([
+        str(ffmpeg), "-nostdin", "-v", "error", "-ss", str(item["clip_start"]),
+        "-i", str(audio), "-t", str(item["clip_end"] - item["clip_start"]),
+        "-map", "0:a:0", "-ar", "16000", "-ac", "1", "-f", "s16le", "-",
+    ])
+    if not raw:
+        raise ValueError("Empty review range")
+    return raw
+
+
+def _run_rerun(queue, queue_hash, review, review_hash, model_path, language, *, include_retained=False, model_cache=None, source=None):
     if queue_hash != review["queue_sha256"]:
         raise ValueError("The review belongs to a different queue")
     pending = set(review["pending_ids"])
@@ -358,19 +370,25 @@ def _run_rerun(queue, queue_hash, review, review_hash, model_path, language, *, 
     for item in queue["items"]:
         if item["id"] not in pending:
             continue
-        clip = Path(item["clip"])
-        if digest(clip) != item["clip_sha256"]:
-            raise ValueError(f"Clip hash mismatch for item {item['id']}")
-        with wave.open(str(clip)) as stream:
-            if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, 16000):
-                raise ValueError("Expected 16 kHz mono PCM review clips")
-            pcm = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2").astype(np.float32) / 32768
+        if source:
+            raw = review_samples(*source, item)
+            binding = {"pcm_sha256": hashlib.sha256(raw).hexdigest()}
+        else:
+            clip = Path(item["clip"])
+            if digest(clip) != item["clip_sha256"]:
+                raise ValueError(f"Clip hash mismatch for item {item['id']}")
+            with wave.open(str(clip)) as stream:
+                if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, 16000):
+                    raise ValueError("Expected 16 kHz mono PCM review clips")
+                raw = stream.readframes(stream.getnframes())
+            binding = {"clip_sha256": item["clip_sha256"]}
+        pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
         segments, _ = model.transcribe(
             pcm, language=language, temperature=0, beam_size=10, word_timestamps=True,
             vad_filter=False, condition_on_previous_text=False, no_speech_threshold=None,
         )
         evidence.append({
-            "id": item["id"], "clip_sha256": item["clip_sha256"],
+            "id": item["id"], **binding,
             "chapter_offset_seconds": item["clip_start"], "segments": [asdict(segment) for segment in segments],
         })
     return {
@@ -579,16 +597,20 @@ def prepare_round(args, folder, audio, reference, identity, *, model_cache=None)
         raise ValueError("Audio changed during blind transcription")
     with tempfile.TemporaryDirectory(dir=folder.parent) as scratch:
         ready = Path(scratch) / "round"
-        clips = ready / "clips"
-        clips.mkdir(parents=True)
+        ready.mkdir()
+        clips = None
+        if not identity.get("no_clips"):
+            clips = ready / "clips"
+            clips.mkdir()
         receipt = ready / "blind.json"
         write_json(receipt, report)
         queue = plan(argparse.Namespace(receipt=receipt, reference=reference, audio=audio,
                                         alternate=None, suggestion=None, clips=clips, ffmpeg=args.ffmpeg))
         if digest(audio) != identity["audio_sha256"] or queue["reference_sha256"] != identity["reference_sha256"]:
             raise ValueError("Chapter inputs changed during review setup")
-        for item in queue["items"]:
-            item["clip"] = str(folder / "clips" / Path(item["clip"]).name)
+        if clips:
+            for item in queue["items"]:
+                item["clip"] = str(folder / "clips" / Path(item["clip"]).name)
         write_json(ready / "queue.json", queue)
         write_json(ready / "inputs.json", identity)
         # Publishing the complete directory prevents half-extracted queues from becoming resumable.
@@ -610,10 +632,14 @@ def review_round(args, audio, reference, folder, identity, *, learned_rules=None
                             for item in queue["items"]]} != current
             or current["reference_sha256"] != identity["reference_sha256"]):
         raise ValueError("Review queue no longer matches the blind receipt and script")
-    for item in queue["items"]:
-        clip = folder / "clips" / f"{item['id']:03}.wav"
-        if Path(item["clip"]) != clip or digest(clip) != item["clip_sha256"]:
-            raise ValueError(f"Review clip changed: {clip}")
+    if identity.get("no_clips"):
+        if queue != current:
+            raise ValueError("Unexpected clip metadata in a clip-free review")
+    else:
+        for item in queue["items"]:
+            clip = folder / "clips" / f"{item['id']:03}.wav"
+            if Path(item["clip"]) != clip or digest(clip) != item["clip_sha256"]:
+                raise ValueError(f"Review clip changed: {clip}")
     decisions = folder / "decisions.json"
     if not decisions.exists():
         write_json(decisions, {"queue_sha256": digest(queue_path), "decisions": []}, create=True)
@@ -626,6 +652,7 @@ def review_round(args, audio, reference, folder, identity, *, learned_rules=None
         write_json(evidence, _run_rerun(
             queue, base_result["queue_sha256"], base_result, base_digest,
             args.model, args.language, include_retained=True, model_cache=model_cache,
+            source=(args.ffmpeg, audio) if identity.get("no_clips") else None,
         ))
     rerun_data, rerun_hash = read_hashed(evidence) if evidence.exists() else (None, None)
     result = _apply_carried_evidence(queue, base_result, rerun_data, rerun_hash, learned_rules or {})
@@ -1074,6 +1101,10 @@ def job(args):
     recipe = {"version": 1, "language": args.language, "device": "cuda", "compute_type": "int8_float16",
               "ffmpeg_sha256": digest(args.ffmpeg),
               "model": {name: digest(args.model.parent / name) for name in model_files}}
+    if getattr(args, "no_clips", False):
+        if args.stage or args.renderer or any("audio" not in chapter for chapter in chapters.values()):
+            raise ValueError("--no-clips requires existing audio and excludes rendering and staging")
+        recipe["no_clips"] = True
     workspace = args.workspace.resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     if getattr(args, "stage", None):
@@ -1262,6 +1293,8 @@ def main():
     run.add_argument("--renderer", type=Path, help="Local renderer config for chapters supplied as scripts")
     run.add_argument("--max-retries", type=int, default=2, help="Automatic synthesis retries after flagged discrepancies")
     run.add_argument("--learned", action="append", type=Path, default=[], help="Prior review or learned.json file to verify against new clips")
+    run.add_argument("--no-clips", action="store_true",
+                     help="Review existing audio in place without writing clips, rendering or staging")
     run.add_argument("--stage", type=Path, help="New local staging directory for Rust plan/verify/apply delivery")
     repair = commands.add_parser("patch", help="Apply an equal-length donor interval to a new WAV")
     for name in ("audio", "donor", "output"):

@@ -20,6 +20,9 @@ const plan = z.record(z.string(), z.unknown());
 const readShape = z.discriminatedUnion("operation", [
   z.strictObject({ operation: z.literal("diagnostics") }),
   z.strictObject({ operation: z.enum(["scan", "photo-evidence", "duplicates"]), root: alias, files }),
+  z.strictObject({ operation: z.literal("duplicate-discover"), root: alias }),
+  z.strictObject({ operation: z.literal("duplicate-plan"), root: alias, quarantine: pathArg,
+    decisions: z.array(z.strictObject({ duplicate: pathArg, keeper: pathArg, expected_sha256: digest })).min(1).max(1000) }),
   z.strictObject({ operation: z.literal("photo-suggest"), root: alias, file: pathArg, model: z.string().max(160) }),
   z.strictObject({ operation: z.literal("video-inventory"), root: alias, files: files.max(32) }),
   z.strictObject({ operation: z.literal("video-archive-plan"), source: alias, destination: alias, files: files.max(32), inventory: plan }),
@@ -217,6 +220,9 @@ export function createAdapter(config: {
       case "photo-evidence":
       case "video-inventory":
       case "duplicates": return invoke([root(request.root), ...request.files]);
+      case "duplicate-discover": return invoke([root(request.root)]);
+      case "duplicate-plan": return withFiles([JSON.stringify(request.decisions)], ([decisions]) =>
+        invoke([root(request.root), request.quarantine, decisions]));
       case "photo-suggest": return invoke([root(request.root), request.file, request.model]);
       case "transcribe": return invoke([root(request.root), request.file, request.language]);
       case "speech-preview": return invoke([root(request.root), request.file, request.voice]);

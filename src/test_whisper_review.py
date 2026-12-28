@@ -157,6 +157,44 @@ class NarrationReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "choose a fresh path"):
             review.stage_delivery(stage, result, sources)
 
+    def test_in_place_job_retries_without_audio_files(self):
+        model = self._setup_model_dir()
+        ffmpeg = self.root / "ffmpeg.exe"
+        ffmpeg.write_bytes(b"ffmpeg")
+        audio = self.root / "chapter.mp3"
+        audio.write_bytes(b"mock input")
+        script = self.root / "script.txt"
+        script.write_text("Ask Newport today.", encoding="utf-8")
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps({"chapters": {"001": {
+            "audio": audio.name, "reference": script.name,
+        }}}), encoding="utf-8")
+        workspace = self.root / "review"
+        args = argparse.Namespace(manifest=manifest, workspace=workspace, model=model,
+                                  ffmpeg=ffmpeg, language="en", renderer=None,
+                                  max_retries=0, learned=[], stage=None, no_clips=True)
+        for field in ("renderer", "stage"):
+            with self.assertRaisesRegex(ValueError, "--no-clips"):
+                review.job(argparse.Namespace(**{**vars(args), field: self.root / field}))
+
+        class MockModel:
+            def transcribe(self, pcm, **kwargs):
+                return [_fake_segment("Ask new port today", len(pcm) / 16000.0)], _FakeInfo()
+
+        with patch.object(review, "decode", return_value=np.zeros(16000, dtype="<i2")), \
+             patch.object(review, "review_samples", return_value=bytes(32000)) as samples, \
+             patch("whisper_worker.faster_model", return_value=MockModel()):
+            result = review.job(args)
+            self.assertFalse(result["ready"])
+            self.assertEqual(result, review.job(args))
+            samples.assert_called_once()
+            self.assertEqual(samples.call_args.args[:2], (ffmpeg, audio))
+        entry = review.read(Path(result["chapters"]["001"]["rerun"]))["clips"][0]
+        self.assertIn("pcm_sha256", entry)
+        self.assertNotIn("clip_sha256", entry)
+        self.assertFalse(list(workspace.rglob("clips")))
+        self.assertTrue(all(path.suffix == ".json" for path in workspace.rglob("*") if path.is_file()))
+
     def test_job_stages_only_when_ready_and_prints_rust_commands(self):
         model = self._setup_model_dir()
         ffmpeg = self.root / "ffmpeg.exe"
