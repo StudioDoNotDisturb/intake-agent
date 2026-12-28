@@ -28,6 +28,8 @@ const USAGE: &str = "Usage:
   intake-agent photo-suggest <absolute-root> <relative-photo> <installed-model:tag>
   intake-agent caption-plan <absolute-root> <decisions.json>
   intake-agent duplicates <absolute-root> <relative-file>...
+  intake-agent duplicate-discover <absolute-directory>
+  intake-agent duplicate-plan <absolute-root> <relative-quarantine-dir> <decisions.json>
   intake-agent verify <plan.json> <absolute-source-root> <absolute-destination-root> <action-id>...
   intake-agent apply <plan.json> <absolute-source-root> <absolute-destination-root> <absolute-new-journal> <action-id>...
   intake-agent receipt <absolute-journal>
@@ -60,6 +62,8 @@ const RPC_READ_COMMANDS: &[&str] = &[
     "speech-preview",
     "caption-plan",
     "duplicates",
+    "duplicate-discover",
+    "duplicate-plan",
     "verify",
     "receipt",
     "undo-plan",
@@ -162,6 +166,8 @@ fn run(arguments: &[PathBuf], _adapter: bool) -> io::Result<(Value, bool)> {
                 "photo-suggest",
                 "caption-plan",
                 "duplicates",
+                "duplicate-discover",
+                "duplicate-plan",
             ];
             if cfg!(any(windows, target_os = "linux")) {
                 commands.extend([
@@ -348,6 +354,14 @@ fn run(arguments: &[PathBuf], _adapter: bool) -> io::Result<(Value, bool)> {
         }
         [command, root, selected @ ..] if command.as_os_str() == "duplicates" => Ok((
             serde_json::to_value(organization::duplicates(root, selected)?)?,
+            true,
+        )),
+        [command, root] if command.as_os_str() == "duplicate-discover" => Ok((
+            serde_json::to_value(organization::discover_duplicates(root)?)?,
+            true,
+        )),
+        [command, root, quarantine, decisions] if command.as_os_str() == "duplicate-plan" => Ok((
+            serde_json::to_value(organization::duplicate_plan(root, quarantine, decisions)?)?,
             true,
         )),
         #[cfg(any(windows, target_os = "linux"))]

@@ -64,6 +64,8 @@ pub struct Action {
     pub destination_parent_id: Option<FileId>,
     pub placement: Placement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_keeper: Option<Asset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<recording::AudioRecipe>,
@@ -537,6 +539,7 @@ fn build_plan(
             } else {
                 Placement::CopyRetain
             },
+            duplicate_keeper: None,
             caption,
             audio,
             clip,

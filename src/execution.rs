@@ -286,7 +286,7 @@ pub(crate) fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn validate_plan(plan: &Plan, selection: &[u32]) -> io::Result<Vec<u32>> {
+pub(crate) fn validate_plan(plan: &Plan, selection: &[u32]) -> io::Result<Vec<u32>> {
     if plan.body.schema_version != SCHEMA_VERSION || plan.sha256 != plan_digest(&plan.body)? {
         return Err(invalid(
             "Plan version or digest mismatch. Generate a fresh plan.",
@@ -305,6 +305,20 @@ fn validate_plan(plan: &Plan, selection: &[u32]) -> io::Result<Vec<u32>> {
         let destination = &action.destination;
         validate_relative(source)?;
         validate_relative(destination)?;
+        if let Some(keeper) = &action.duplicate_keeper {
+            validate_relative(&keeper.relative_path)?;
+            if !same_root
+                || action.placement != Placement::MoveIfSameFilesystemElseCopyRetain
+                || keeper.relative_path == *source
+                || keeper.bytes != action.source.bytes
+                || keeper.sha256 != action.source.sha256
+                || keeper.file_id == action.source.file_id
+                || keeper.file_id.is_none()
+                || keeper.parent_id.is_none()
+            {
+                return Err(invalid("Invalid duplicate keeper"));
+            }
+        }
         let valid_output = match (&action.caption, &action.audio, &action.clip) {
             (Some(caption), None, None) => {
                 same_root
@@ -372,6 +386,14 @@ fn validate_plan(plan: &Plan, selection: &[u32]) -> io::Result<Vec<u32>> {
     if same_root && sources.keys().any(|source| destinations.contains(source)) {
         return Err(invalid("A destination aliases a source path"));
     }
+    for action in &plan.body.actions {
+        if let Some(keeper) = &action.duplicate_keeper {
+            let key = keeper.relative_path.to_string_lossy().to_lowercase();
+            if sources.contains_key(&key) || destinations.contains(&key) {
+                return Err(invalid("Duplicate keeper overlaps a planned action"));
+            }
+        }
+    }
     Ok(selected.into_iter().collect())
 }
 
@@ -413,6 +435,7 @@ fn preview(plan: &Plan, ids: &[u32]) -> Value {
 fn check_selected(plan: &Plan, ids: &[u32]) -> io::Result<()> {
     for id in ids {
         let action = action(plan, *id);
+        verify_keeper(plan, action)?;
         let paths = Paths::bind(plan, action)?;
         paths.require_absent()?;
         paths.verified_source(&action.source)?;
@@ -422,6 +445,20 @@ fn check_selected(plan: &Plan, ids: &[u32]) -> io::Result<()> {
         if let Some(recipe) = &action.clip {
             recipe.engines()?;
         }
+    }
+    Ok(())
+}
+
+fn verify_keeper(plan: &Plan, action: &Action) -> io::Result<()> {
+    if let Some(keeper) = &action.duplicate_keeper {
+        let path = plan.body.source_root.join(&keeper.relative_path);
+        #[cfg(windows)]
+        let parent = PinnedDirectory::open(parent(&path)?)?;
+        #[cfg(target_os = "linux")]
+        let parent = execution_directory(parent(&path)?)?;
+        expect_id(Some(parent.id), keeper.parent_id, "keeper directory")?;
+        let mut file = parent.open_file(basename(&path)?, Access::Read)?;
+        verify_file(&mut file, keeper.file_id, keeper)?;
     }
     Ok(())
 }
@@ -480,6 +517,9 @@ fn confirm(
             action.source.bytes,
             action.source.sha256
         )?;
+        if let Some(keeper) = &action.duplicate_keeper {
+            writeln!(terminal, "   Verified keeper: {:?}", keeper.relative_path)?;
+        }
         if let Some(caption) = &action.caption {
             writeln!(terminal, "   Caption: {caption:?}")?;
         }
@@ -888,6 +928,7 @@ fn placement(
     action: &Action,
     observe: &mut impl FnMut(Boundary),
 ) -> io::Result<()> {
+    verify_keeper(&journal.run.plan, action)?;
     let id = action.id;
     let paths = Paths::bind(&journal.run.plan, action)?;
     let asset = &action.source;
@@ -1277,6 +1318,7 @@ pub fn undo_plan(path: &Path, root: &Path, ids: &[u32]) -> io::Result<Plan> {
             destination: forward.source.relative_path.clone(),
             destination_parent_id: forward.source.parent_id,
             placement: Placement::MoveIfSameFilesystemElseCopyRetain,
+            duplicate_keeper: None,
             caption: None,
             audio: None,
             clip: None,

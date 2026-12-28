@@ -626,6 +626,44 @@ fn undo_refuses_conflicts_and_restores_only_the_approved_move() {
 
 #[test]
 #[cfg_attr(target_os = "linux", ignore = "requires a private btrfs fixture root")]
+fn duplicate_quarantine_requires_unchanged_keeper() {
+    let _test = FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let root = f.source();
+    fs::create_dir(root.join("quarantine")).unwrap();
+    fs::write(root.join("copy.txt"), PAYLOAD).unwrap();
+    let decisions = f.0.join("duplicate-decisions.json");
+    fs::write(&decisions, json!([{"duplicate":"copy.txt","keeper":"a.txt","expected_sha256":format!("{:x}", Sha256::digest(PAYLOAD))}]).to_string()).unwrap();
+    let plan =
+        crate::organization::duplicate_plan(&root, Path::new("quarantine"), &decisions).unwrap();
+    assert!(validate_plan(&plan, &[1]).is_ok());
+    assert!(check_selected(&plan, &[1]).is_ok());
+    let mut forged = plan.clone();
+    forged.body.actions[0].duplicate_keeper = Some(forged.body.actions[0].source.clone());
+    forged.sha256 = plan_digest(&forged.body).unwrap();
+    assert!(validate_plan(&forged, &[1]).is_err());
+    fs::write(root.join("a.txt"), b"different keeper").unwrap();
+    assert!(f.start(plan, false, &[1], |_| {}).is_err());
+    assert!(root.join("copy.txt").exists());
+    fs::write(root.join("a.txt"), PAYLOAD).unwrap();
+    let plan =
+        crate::organization::duplicate_plan(&root, Path::new("quarantine"), &decisions).unwrap();
+    assert!(f.start(plan, false, &[1], |_| {}).unwrap().1);
+    assert!(!root.join("copy.txt").exists());
+    assert_eq!(fs::read(root.join("quarantine/copy.txt")).unwrap(), PAYLOAD);
+    assert_eq!(fs::read(root.join("a.txt")).unwrap(), PAYLOAD);
+    let undo = undo_plan(&f.journal(), &root, &[1]).unwrap();
+    assert!(
+        start(undo, vec![1], &root, &root, &f.0.join("undo.jsonl"), |_| {})
+            .unwrap()
+            .1
+    );
+    assert_eq!(fs::read(root.join("copy.txt")).unwrap(), PAYLOAD);
+    assert!(!root.join("quarantine/copy.txt").exists());
+}
+
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "requires a private btrfs fixture root")]
 fn organize_uses_validated_dates_and_categories_with_full_hash_duplicate_review() {
     let _test = FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
@@ -657,6 +695,18 @@ fn organize_uses_validated_dates_and_categories_with_full_hash_duplicate_review(
     assert_eq!(report["groups"].as_array().unwrap().len(), 1);
     assert_eq!(report["groups"][0].as_array().unwrap().len(), 2);
     assert_eq!(report["groups"][0][1]["relative_path"], "copy.txt");
+    let found =
+        serde_json::to_value(crate::organization::discover_duplicates(&root).unwrap()).unwrap();
+    assert_eq!(found["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(found["groups"][0].as_array().unwrap().len(), 2);
+    let empty = root.join("single");
+    fs::create_dir(&empty).unwrap();
+    fs::write(empty.join("one.txt"), b"one").unwrap();
+    assert!(serde_json::to_value(crate::organization::discover_duplicates(&empty).unwrap()).unwrap()["groups"].as_array().unwrap().is_empty());
+    for i in 0..1000 {
+        fs::write(empty.join(format!("{i}.txt")), b"").unwrap();
+    }
+    assert!(crate::organization::discover_duplicates(&empty).is_err());
     for invalid in [
         r#"[{"file":"a.txt","date":"2023-02-29"}]"#,
         r#"[{"file":"a.txt","date":"2024-02-29","category":"../photos"}]"#,

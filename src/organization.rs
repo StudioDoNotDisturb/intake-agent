@@ -1,6 +1,6 @@
 use crate::{
-    Asset, Output, Plan, build_plan, caption_path, inspect_selection, invalid, portable_component,
-    scan,
+    Asset, Output, Plan, build_plan, caption_path, checked_root, inspect_selection, invalid,
+    portable_component, scan,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -512,4 +512,94 @@ pub fn duplicates(root: &Path, selected: &[PathBuf]) -> io::Result<Duplicates> {
             .filter(|group| group.len() > 1)
             .collect(),
     })
+}
+
+/// Review one directory only. Refuse oversized directories rather than silently
+/// returning an incomplete duplicate report.
+pub fn discover_duplicates(root: &Path) -> io::Result<Duplicates> {
+    let checked = checked_root(root)?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&checked)? {
+        let entry = entry?;
+        if entries.len() == 1000 {
+            return Err(invalid("Directory exceeds the 1000-entry review limit"));
+        }
+        entries.push(entry);
+    }
+    let mut sizes: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+    for entry in entries {
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.is_file() {
+            sizes
+                .entry(metadata.len())
+                .or_default()
+                .push(entry.file_name().into());
+        }
+    }
+    let mut selected: Vec<_> = sizes
+        .into_values()
+        .filter(|v| v.len() > 1)
+        .flatten()
+        .collect();
+    selected.sort();
+    if selected.is_empty() {
+        return Ok(Duplicates {
+            schema_version: crate::SCHEMA_VERSION,
+            root: checked,
+            groups: Vec::new(),
+        });
+    }
+    duplicates(root, &selected)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DuplicateDecision {
+    duplicate: PathBuf,
+    keeper: PathBuf,
+    expected_sha256: String,
+}
+
+/// Plan reversible same-root quarantine moves from explicit reviewed pairs.
+pub fn duplicate_plan(root: &Path, quarantine: &Path, decisions: &Path) -> io::Result<Plan> {
+    let decisions: Vec<DuplicateDecision> = read_decisions(decisions)?;
+    if decisions.is_empty() || decisions.len() > 1000 {
+        return Err(invalid("Select between 1 and 1000 duplicate pairs"));
+    }
+    let mut sources = Vec::new();
+    let mut keepers = Vec::new();
+    let mut canonical = None;
+    for decision in decisions {
+        let mut pair = scan(root, &[decision.duplicate, decision.keeper])?;
+        let keeper = pair.assets.pop().expect("two selected files");
+        let duplicate = pair.assets.pop().expect("two selected files");
+        if duplicate.sha256 != decision.expected_sha256
+            || keeper.sha256 != duplicate.sha256
+            || keeper.bytes != duplicate.bytes
+            || keeper.file_id == duplicate.file_id
+        {
+            return Err(invalid("Duplicate pair or reviewed hash did not match"));
+        }
+        canonical = Some(pair.root);
+        sources.push(duplicate);
+        keepers.push(keeper);
+    }
+    let source = crate::Scan {
+        schema_version: crate::SCHEMA_VERSION,
+        root: canonical.unwrap(),
+        assets: sources,
+    };
+    let mut plan = build_plan(source, root, |_| {
+        Ok((quarantine.to_path_buf(), Output::Filing(None)))
+    })?;
+    for (action, keeper) in plan.body.actions.iter_mut().zip(keepers) {
+        action.duplicate_keeper = Some(keeper);
+    }
+    plan.sha256 = crate::plan_digest(&plan.body)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    crate::execution::validate_plan(
+        &plan,
+        &(1..=plan.body.actions.len() as u32).collect::<Vec<_>>(),
+    )?;
+    Ok(plan)
 }

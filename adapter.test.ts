@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { expect, test } from "bun:test";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
@@ -78,6 +78,16 @@ test("real authenticated HTTP and stdio MCP return the CLI photo evidence and se
         await writeFile(join(photos, photo), png);
       }
     }
+    await mkdir(join(photos, "quarantine"));
+    await writeFile(join(photos, "copy.png"), png);
+    const discover = { operation: "duplicate-discover", root: "photos" };
+    const discovery = await (await request(discover)).json();
+    expect(discovery.record.groups[0]).toHaveLength(2);
+    expect((await mcp(discover)).structuredContent).toEqual(discovery);
+    const duplicatePlan = { operation: "duplicate-plan", root: "photos", quarantine: "quarantine", decisions: [{ duplicate: "copy.png", keeper: photo, expected_sha256: createHash("sha256").update(png).digest("hex") }] };
+    const planned = await (await request(duplicatePlan)).json();
+    expect(planned.record.body.actions[0].duplicate_keeper.relative_path).toBe(photo);
+    expect((await mcp(duplicatePlan)).structuredContent).toEqual(planned);
     expect((await request({ operation: "diagnostics" }, false)).status).toBe(401);
     const diagnostics = await (await request({ operation: "diagnostics" })).json();
     expect(diagnostics.record.root_aliases).toEqual(Object.keys(roots).sort());
