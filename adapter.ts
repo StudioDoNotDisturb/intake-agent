@@ -328,7 +328,7 @@ export function serveHttp(dispatch: Dispatch, token: string, port: number) {
 }
 
 async function serveMcp(dispatch: Dispatch, allowExecution: boolean) {
-  const server = new McpServer({ name: "intake-agent", version: "0.2.0" });
+  const server = new McpServer({ name: "intake-agent", version: "0.3.0" });
   const invoke = async ({ request }: { request: unknown }, { signal }: { signal: AbortSignal }) => {
     try {
       const response = await dispatch(request, signal);
